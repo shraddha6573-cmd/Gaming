@@ -1,0 +1,951 @@
+import React, { useState, useCallback, useMemo, useRef, useEffect } from "react";
+
+/* ============================== CHESS ENGINE ============================== */
+
+const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+function initialBoard() {
+  const b = Array.from({ length: 8 }, () => Array(8).fill(null));
+  const back = ["R", "N", "B", "Q", "K", "B", "N", "R"];
+  for (let c = 0; c < 8; c++) {
+    b[0][c] = { type: back[c], color: "b" };
+    b[1][c] = { type: "P", color: "b" };
+    b[6][c] = { type: "P", color: "w" };
+    b[7][c] = { type: back[c], color: "w" };
+  }
+  return b;
+}
+
+function cloneBoard(b) {
+  return b.map((row) => row.map((p) => (p ? { ...p } : null)));
+}
+
+const inside = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+
+function findKing(board, color) {
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      const p = board[r][c];
+      if (p && p.type === "K" && p.color === color) return [r, c];
+    }
+  return null;
+}
+
+const DIRS = {
+  B: [[-1, -1], [-1, 1], [1, -1], [1, 1]],
+  R: [[-1, 0], [1, 0], [0, -1], [0, 1]],
+  Q: [[-1, -1], [-1, 1], [1, -1], [1, 1], [-1, 0], [1, 0], [0, -1], [0, 1]],
+};
+const KNIGHT_DELTAS = [[-2, -1], [-2, 1], [-1, -2], [-1, 2], [1, -2], [1, 2], [2, -1], [2, 1]];
+const KING_DELTAS = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+
+// pseudo-legal moves (no check filtering), includes castling/en-passant flags
+function pseudoMoves(board, r, c, state) {
+  const p = board[r][c];
+  if (!p) return [];
+  const moves = [];
+  const opp = p.color === "w" ? "b" : "w";
+
+  const push = (tr, tc, extra) => {
+    if (!inside(tr, tc)) return false;
+    const target = board[tr][tc];
+    if (target && target.color === p.color) return false;
+    moves.push({ from: [r, c], to: [tr, tc], ...extra });
+    return !target; // can continue sliding only if empty
+  };
+
+  if (p.type === "P") {
+    const dir = p.color === "w" ? -1 : 1;
+    const startRow = p.color === "w" ? 6 : 1;
+    const promoRow = p.color === "w" ? 0 : 7;
+    if (inside(r + dir, c) && !board[r + dir][c]) {
+      moves.push({ from: [r, c], to: [r + dir, c], promo: r + dir === promoRow });
+      if (r === startRow && !board[r + 2 * dir][c]) {
+        moves.push({ from: [r, c], to: [r + 2 * dir, c], doubleStep: true });
+      }
+    }
+    for (const dc of [-1, 1]) {
+      const tr = r + dir, tc = c + dc;
+      if (!inside(tr, tc)) continue;
+      const target = board[tr][tc];
+      if (target && target.color === opp) {
+        moves.push({ from: [r, c], to: [tr, tc], capture: true, promo: tr === promoRow });
+      } else if (state.enPassant && state.enPassant[0] === tr && state.enPassant[1] === tc) {
+        moves.push({ from: [r, c], to: [tr, tc], capture: true, enPassantCapture: true });
+      }
+    }
+  } else if (p.type === "N") {
+    for (const [dr, dc] of KNIGHT_DELTAS) push(r + dr, c + dc);
+  } else if (p.type === "K") {
+    for (const [dr, dc] of KING_DELTAS) push(r + dr, c + dc);
+    // castling
+    const row = p.color === "w" ? 7 : 0;
+    if (r === row && c === 4 && !state.inCheckNow) {
+      const rights = state.castling[p.color];
+      if (rights.k && !board[row][5] && !board[row][6] && board[row][7]?.type === "R") {
+        if (!isAttacked(board, row, 4, opp) && !isAttacked(board, row, 5, opp) && !isAttacked(board, row, 6, opp)) {
+          moves.push({ from: [r, c], to: [row, 6], castle: "k" });
+        }
+      }
+      if (rights.q && !board[row][1] && !board[row][2] && !board[row][3] && board[row][0]?.type === "R") {
+        if (!isAttacked(board, row, 4, opp) && !isAttacked(board, row, 3, opp) && !isAttacked(board, row, 2, opp)) {
+          moves.push({ from: [r, c], to: [row, 2], castle: "q" });
+        }
+      }
+    }
+  } else {
+    for (const [dr, dc] of DIRS[p.type]) {
+      let tr = r + dr, tc = c + dc;
+      while (push(tr, tc)) {
+        tr += dr;
+        tc += dc;
+      }
+    }
+  }
+  return moves;
+}
+
+function isAttacked(board, r, c, byColor) {
+  // pawn attacks
+  const pawnDir = byColor === "w" ? 1 : -1; // attacker pawn moves opposite to find source
+  for (const dc of [-1, 1]) {
+    const sr = r + pawnDir, sc = c + dc;
+    if (inside(sr, sc)) {
+      const p = board[sr][sc];
+      if (p && p.type === "P" && p.color === byColor) return true;
+    }
+  }
+  for (const [dr, dc] of KNIGHT_DELTAS) {
+    const sr = r + dr, sc = c + dc;
+    if (inside(sr, sc)) {
+      const p = board[sr][sc];
+      if (p && p.type === "N" && p.color === byColor) return true;
+    }
+  }
+  for (const [dr, dc] of KING_DELTAS) {
+    const sr = r + dr, sc = c + dc;
+    if (inside(sr, sc)) {
+      const p = board[sr][sc];
+      if (p && p.type === "K" && p.color === byColor) return true;
+    }
+  }
+  for (const [dr, dc] of DIRS.B) {
+    let sr = r + dr, sc = c + dc;
+    while (inside(sr, sc)) {
+      const p = board[sr][sc];
+      if (p) {
+        if (p.color === byColor && (p.type === "B" || p.type === "Q")) return true;
+        break;
+      }
+      sr += dr;
+      sc += dc;
+    }
+  }
+  for (const [dr, dc] of DIRS.R) {
+    let sr = r + dr, sc = c + dc;
+    while (inside(sr, sc)) {
+      const p = board[sr][sc];
+      if (p) {
+        if (p.color === byColor && (p.type === "R" || p.type === "Q")) return true;
+        break;
+      }
+      sr += dr;
+      sc += dc;
+    }
+  }
+  return false;
+}
+
+function applyMove(board, move, color) {
+  const nb = cloneBoard(board);
+  const [fr, fc] = move.from;
+  const [tr, tc] = move.to;
+  const piece = nb[fr][fc];
+  nb[fr][fc] = null;
+  if (move.enPassantCapture) {
+    nb[fr][tc] = null; // captured pawn sits beside
+  }
+  nb[tr][tc] = { ...piece, type: move.promoteTo || piece.type };
+  if (move.castle === "k") {
+    const row = color === "w" ? 7 : 0;
+    nb[row][5] = nb[row][7];
+    nb[row][7] = null;
+  } else if (move.castle === "q") {
+    const row = color === "w" ? 7 : 0;
+    nb[row][3] = nb[row][0];
+    nb[row][0] = null;
+  }
+  return nb;
+}
+
+function getLegalMoves(board, r, c, state) {
+  const p = board[r][c];
+  if (!p) return [];
+  const moves = pseudoMoves(board, r, c, state);
+  return moves.filter((m) => {
+    const nb = applyMove(board, m, p.color);
+    const [kr, kc] = findKing(nb, p.color);
+    return !isAttacked(nb, kr, kc, p.color === "w" ? "b" : "w");
+  });
+}
+
+function allLegalMoves(board, color, state) {
+  const all = [];
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      const p = board[r][c];
+      if (p && p.color === color) {
+        const st = { ...state, inCheckNow: isAttacked(board, ...findKing(board, color), color === "w" ? "b" : "w") };
+        all.push(...getLegalMoves(board, r, c, st));
+      }
+    }
+  return all;
+}
+
+const PIECE_GLYPH = {
+  w: { K: "♔", Q: "♕", R: "♖", B: "♗", N: "♘", P: "♙" },
+  b: { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" },
+};
+const PIECE_NAME = { K: "King", Q: "Queen", R: "Rook", B: "Bishop", N: "Knight", P: "Pawn" };
+const PIECE_VALUE = { P: 1, N: 3, B: 3, R: 5, Q: 9, K: 0 };
+
+function squareName(r, c) {
+  return FILES[c] + (8 - r);
+}
+
+function notation(move, board, piece, isCheck, isMate) {
+  if (move.castle === "k") return isMate ? "O-O#" : isCheck ? "O-O+" : "O-O";
+  if (move.castle === "q") return isMate ? "O-O-O#" : isCheck ? "O-O-O+" : "O-O-O";
+  const dest = squareName(...move.to);
+  let s = "";
+  if (piece.type !== "P") {
+    s += piece.type;
+    if (move.capture) s += "x";
+  } else if (move.capture) {
+    s += FILES[move.from[1]] + "x";
+  }
+  s += dest;
+  if (move.promoteTo) s += "=" + move.promoteTo;
+  if (isMate) s += "#";
+  else if (isCheck) s += "+";
+  return s;
+}
+
+/* ============================== AI ENGINE ============================== */
+
+const opp = (color) => (color === "w" ? "b" : "w");
+
+// small positional bonuses to discourage the AI from playing purely materially
+const CENTER_BONUS = [
+  [0, 0, 0, 0, 0, 0, 0, 0],
+  [0, 1, 1, 1, 1, 1, 1, 0],
+  [0, 1, 2, 2, 2, 2, 1, 0],
+  [0, 1, 2, 3, 3, 2, 1, 0],
+  [0, 1, 2, 3, 3, 2, 1, 0],
+  [0, 1, 2, 2, 2, 2, 1, 0],
+  [0, 1, 1, 1, 1, 1, 1, 0],
+  [0, 0, 0, 0, 0, 0, 0, 0],
+];
+
+function evaluateBoard(board) {
+  let score = 0;
+  for (let r = 0; r < 8; r++)
+    for (let c = 0; c < 8; c++) {
+      const p = board[r][c];
+      if (!p) continue;
+      const val = PIECE_VALUE[p.type] * 100 + CENTER_BONUS[r][c] * (p.type === "P" || p.type === "N" ? 3 : 1);
+      score += p.color === "w" ? val : -val;
+    }
+  return score;
+}
+
+function updateCastlingRights(castling, color, move, board) {
+  const nc = { w: { ...castling.w }, b: { ...castling.b } };
+  const piece = board[move.from[0]][move.from[1]];
+  if (piece.type === "K") nc[color] = { k: false, q: false };
+  if (piece.type === "R") {
+    const row = color === "w" ? 7 : 0;
+    if (move.from[0] === row && move.from[1] === 0) nc[color].q = false;
+    if (move.from[0] === row && move.from[1] === 7) nc[color].k = false;
+  }
+  const target = board[move.to[0]][move.to[1]];
+  if (target && target.type === "R") {
+    const oc = opp(color);
+    const row = oc === "w" ? 7 : 0;
+    if (move.to[0] === row && move.to[1] === 0) nc[oc].q = false;
+    if (move.to[0] === row && move.to[1] === 7) nc[oc].k = false;
+  }
+  return nc;
+}
+
+function negamax(board, castling, enPassant, depth, alpha, beta, color) {
+  const moves = allLegalMoves(board, color, { castling, enPassant });
+  if (moves.length === 0) {
+    const inCheckNow = isAttacked(board, ...findKing(board, color), opp(color));
+    if (inCheckNow) return -99000 - depth;
+    return 0;
+  }
+  if (depth === 0) {
+    return color === "w" ? evaluateBoard(board) : -evaluateBoard(board);
+  }
+  let best = -Infinity;
+  moves.sort((a, b) => (b.capture ? 1 : 0) - (a.capture ? 1 : 0));
+  for (const m of moves) {
+    const finalMove = m.promo ? { ...m, promoteTo: "Q" } : m;
+    const nb = applyMove(board, finalMove, color);
+    const nCastling = updateCastlingRights(castling, color, m, board);
+    const nEnPassant = m.doubleStep ? [(m.from[0] + m.to[0]) / 2, m.from[1]] : null;
+    const val = -negamax(nb, nCastling, nEnPassant, depth - 1, -beta, -alpha, opp(color));
+    if (val > best) best = val;
+    if (val > alpha) alpha = val;
+    if (alpha >= beta) break;
+  }
+  return best;
+}
+
+function findBestMove(board, color, castling, enPassant, depth, randomness) {
+  const moves = allLegalMoves(board, color, { castling, enPassant });
+  if (moves.length === 0) return null;
+  moves.sort((a, b) => (b.capture ? 1 : 0) - (a.capture ? 1 : 0));
+  let best = null;
+  let bestScore = -Infinity;
+  const scored = [];
+  for (const m of moves) {
+    const finalMove = m.promo ? { ...m, promoteTo: "Q" } : m;
+    const nb = applyMove(board, finalMove, color);
+    const nCastling = updateCastlingRights(castling, color, m, board);
+    const nEnPassant = m.doubleStep ? [(m.from[0] + m.to[0]) / 2, m.from[1]] : null;
+    const val = -negamax(nb, nCastling, nEnPassant, depth - 1, -Infinity, Infinity, opp(color));
+    scored.push({ move: m, val });
+    if (val > bestScore) {
+      bestScore = val;
+      best = m;
+    }
+  }
+  if (randomness > 0) {
+    const candidates = scored.filter((s) => s.val >= bestScore - randomness);
+    best = candidates[Math.floor(Math.random() * candidates.length)].move;
+  }
+  return best;
+}
+
+const DIFFICULTY_SETTINGS = {
+  easy: { depth: 1, randomness: 150 },
+  medium: { depth: 2, randomness: 60 },
+  hard: { depth: 3, randomness: 0 },
+};
+
+/* ============================== UI COMPONENT ============================== */
+
+const LIGHT = "#e9dcc3";
+const DARK = "#7c5a3a";
+const ACCENT = "#b8843e";
+
+export default function ChessApp() {
+  const [board, setBoard] = useState(initialBoard);
+  const [turn, setTurn] = useState("w");
+  const [castling, setCastling] = useState({ w: { k: true, q: true }, b: { k: true, q: true } });
+  const [enPassant, setEnPassant] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [legalTargets, setLegalTargets] = useState([]);
+  const [history, setHistory] = useState([]); // {san, board, color}
+  const [stack, setStack] = useState([]); // full state snapshots for undo
+  const [captured, setCaptured] = useState({ w: [], b: [] });
+  const [flipped, setFlipped] = useState(false);
+  const [promoChoice, setPromoChoice] = useState(null); // {move, piece}
+  const [lastMove, setLastMove] = useState(null);
+  const [gameOver, setGameOver] = useState(null);
+  const [hintOn, setHintOn] = useState(false);
+  const [mode, setMode] = useState("ai"); // 'human' | 'ai'
+  const [aiColor, setAiColor] = useState("b");
+  const [difficulty, setDifficulty] = useState("medium");
+  const [aiThinking, setAiThinking] = useState(false);
+  const moveListRef = useRef(null);
+
+  useEffect(() => {
+    if (moveListRef.current) moveListRef.current.scrollTop = moveListRef.current.scrollHeight;
+  }, [history]);
+
+  const state = useMemo(
+    () => ({
+      castling,
+      enPassant,
+      inCheckNow: isAttacked(board, ...(findKing(board, turn) || [0, 0]), turn === "w" ? "b" : "w"),
+    }),
+    [castling, enPassant, board, turn]
+  );
+
+  const inCheck = state.inCheckNow;
+  const kingPos = findKing(board, turn);
+
+  const opponentColor = turn === "w" ? "b" : "w";
+
+  useEffect(() => {
+    if (mode !== "ai" || turn !== aiColor || gameOver || promoChoice) return;
+    setAiThinking(true);
+    const { depth, randomness } = DIFFICULTY_SETTINGS[difficulty];
+    const timer = setTimeout(() => {
+      const move = findBestMove(board, turn, castling, enPassant, depth, randomness);
+      if (move) {
+        const piece = board[move.from[0]][move.from[1]];
+        const finalMove = move.promo ? { ...move, promoteTo: "Q" } : move;
+        commitMove(finalMove, piece);
+      }
+      setAiThinking(false);
+    }, 400);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [board, turn, mode, aiColor, difficulty, gameOver, promoChoice]);
+
+  function commitMove(move, piece) {
+    const captureTarget = board[move.to[0]][move.to[1]];
+    const isEP = move.enPassantCapture;
+    const newBoard = applyMove(board, move, piece.color);
+
+    // captured piece bookkeeping
+    let newCaptured = captured;
+    if (captureTarget || isEP) {
+      const capturedPiece = isEP ? { type: "P", color: opponentColor } : captureTarget;
+      newCaptured = { ...captured, [piece.color]: [...captured[piece.color], capturedPiece.type] };
+    }
+
+    // castling rights update
+    const newCastling = {
+      w: { ...castling.w },
+      b: { ...castling.b },
+    };
+    if (piece.type === "K") {
+      newCastling[piece.color] = { k: false, q: false };
+    }
+    if (piece.type === "R") {
+      const row = piece.color === "w" ? 7 : 0;
+      if (move.from[0] === row && move.from[1] === 0) newCastling[piece.color].q = false;
+      if (move.from[0] === row && move.from[1] === 7) newCastling[piece.color].k = false;
+    }
+    // rook captured
+    if (captureTarget && captureTarget.type === "R") {
+      const row = opponentColor === "w" ? 7 : 0;
+      if (move.to[0] === row && move.to[1] === 0) newCastling[opponentColor].q = false;
+      if (move.to[0] === row && move.to[1] === 7) newCastling[opponentColor].k = false;
+    }
+
+    const newEnPassant = move.doubleStep
+      ? [(move.from[0] + move.to[0]) / 2, move.from[1]]
+      : null;
+
+    // check/mate detection for the move just made, from opponent's perspective
+    const oppInCheck = isAttacked(newBoard, ...findKing(newBoard, opponentColor), piece.color);
+    const oppMoves = allLegalMoves(newBoard, opponentColor, {
+      castling: newCastling,
+      enPassant: newEnPassant,
+    });
+    const isMate = oppInCheck && oppMoves.length === 0;
+    const isStale = !oppInCheck && oppMoves.length === 0;
+
+    const san = notation(move, board, piece, oppInCheck, isMate);
+
+    setStack((s) => [...s, { board, turn, castling, enPassant, captured, lastMove }]);
+    setBoard(newBoard);
+    setTurn(opponentColor);
+    setCastling(newCastling);
+    setEnPassant(newEnPassant);
+    setCaptured(newCaptured);
+    setHistory((h) => [...h, { san, color: piece.color }]);
+    setLastMove(move);
+    setSelected(null);
+    setLegalTargets([]);
+
+    if (isMate) setGameOver(`Checkmate — ${piece.color === "w" ? "White" : "Black"} wins`);
+    else if (isStale) setGameOver("Stalemate — Draw");
+    else setGameOver(null);
+  }
+
+  const handleSquareClick = useCallback(
+    (r, c) => {
+      if (gameOver || aiThinking || (mode === "ai" && turn === aiColor)) return;
+      const piece = board[r][c];
+
+      if (selected) {
+        const move = legalTargets.find((m) => m.to[0] === r && m.to[1] === c);
+        if (move) {
+          const movingPiece = board[selected[0]][selected[1]];
+          if (move.promo) {
+            setPromoChoice({ move, piece: movingPiece });
+            return;
+          }
+          commitMove(move, movingPiece);
+          return;
+        }
+      }
+
+      if (piece && piece.color === turn) {
+        setSelected([r, c]);
+        setLegalTargets(getLegalMoves(board, r, c, state));
+      } else {
+        setSelected(null);
+        setLegalTargets([]);
+      }
+    },
+    [board, selected, legalTargets, turn, state, gameOver, aiThinking, mode, aiColor]
+  );
+
+  function choosePromotion(type) {
+    const movingPiece = promoChoice.piece;
+    commitMove({ ...promoChoice.move, promoteTo: type }, movingPiece);
+    setPromoChoice(null);
+  }
+
+  function handleUndo() {
+    if (stack.length === 0) return;
+    const prev = stack[stack.length - 1];
+    setStack((s) => s.slice(0, -1));
+    setBoard(prev.board);
+    setTurn(prev.turn);
+    setCastling(prev.castling);
+    setEnPassant(prev.enPassant);
+    setCaptured(prev.captured);
+    setLastMove(prev.lastMove);
+    setHistory((h) => h.slice(0, -1));
+    setSelected(null);
+    setLegalTargets([]);
+    setGameOver(null);
+  }
+
+  function handleReset() {
+    setBoard(initialBoard());
+    setTurn("w");
+    setCastling({ w: { k: true, q: true }, b: { k: true, q: true } });
+    setEnPassant(null);
+    setSelected(null);
+    setLegalTargets([]);
+    setHistory([]);
+    setStack([]);
+    setCaptured({ w: [], b: [] });
+    setLastMove(null);
+    setGameOver(null);
+    setPromoChoice(null);
+    setAiThinking(false);
+  }
+
+  const rows = flipped ? [...Array(8).keys()].reverse() : [...Array(8).keys()];
+  const cols = flipped ? [...Array(8).keys()].reverse() : [...Array(8).keys()];
+
+  const materialDiff = useMemo(() => {
+    const score = (color) => captured[color].reduce((s, t) => s + PIECE_VALUE[t], 0);
+    return score("w") - score("b");
+  }, [captured]);
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        width: "100%",
+        background: "radial-gradient(ellipse at top, #2a2018 0%, #15110c 65%)",
+        fontFamily: "'Iowan Old Style', 'Palatino Linotype', Georgia, serif",
+        color: "#ece2d0",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        padding: "32px 16px 64px",
+        boxSizing: "border-box",
+      }}
+    >
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@500;700&family=Crimson+Pro:ital,wght@0,400;0,600;1,400&display=swap');
+        * { box-sizing: border-box; }
+        .cz { font-family: 'Cinzel', serif; }
+        .crimson { font-family: 'Crimson Pro', serif; }
+        .sq { transition: background-color .15s ease; cursor: pointer; position: relative; user-select:none; }
+        .sq:hover { filter: brightness(1.08); }
+        .piece { transition: transform .12s ease; }
+        .glow { animation: pulse 1.6s ease-in-out infinite; }
+        @keyframes pulse { 0%,100%{ box-shadow: inset 0 0 0 3px rgba(196,58,58,.9);} 50%{ box-shadow: inset 0 0 0 6px rgba(196,58,58,.55);} }
+        .fadein { animation: fadein .35s ease; }
+        @keyframes fadein { from{opacity:0; transform:translateY(4px);} to{opacity:1; transform:translateY(0);} }
+        .btn { cursor:pointer; border:1px solid #6b5535; background:linear-gradient(180deg,#3a2e1f,#241c12); color:#e6d8b8; padding:9px 16px; border-radius:3px; font-family:'Cinzel',serif; font-size:12px; letter-spacing:.08em; text-transform:uppercase; transition: all .15s ease; }
+        .btn:hover { border-color:${ACCENT}; color:#fff; box-shadow:0 0 0 1px ${ACCENT}33; }
+        .btn:active { transform: translateY(1px); }
+        ::-webkit-scrollbar{width:8px;} ::-webkit-scrollbar-thumb{background:#4a3a26;border-radius:4px;}
+      `}</style>
+
+      {/* header */}
+      <div style={{ textAlign: "center", marginBottom: 28 }}>
+        <div className="cz" style={{ fontSize: 13, letterSpacing: "0.35em", color: ACCENT, marginBottom: 6 }}>
+          A GAME OF SIXTY-FOUR SQUARES
+        </div>
+        <h1 className="cz" style={{ fontSize: 42, margin: 0, fontWeight: 700, letterSpacing: "0.03em" }}>
+          Walnut & Brass
+        </h1>
+        <div className="crimson" style={{ fontSize: 15, color: "#bba87f", marginTop: 6, fontStyle: "italic" }}>
+          Full legal-move chess — checks, castling, en passant & promotion, all enforced.
+        </div>
+      </div>
+
+      <div style={{ display: "flex", gap: 32, flexWrap: "wrap", justifyContent: "center", maxWidth: 1100, width: "100%" }}>
+        {/* board column */}
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+          {/* turn / status bar */}
+          <div
+            className="fadein"
+            key={gameOver ? "over" : inCheck ? "check" : turn}
+            style={{
+              marginBottom: 12,
+              padding: "8px 20px",
+              borderRadius: 3,
+              border: `1px solid ${gameOver ? "#a33" : ACCENT}55`,
+              background: gameOver ? "rgba(163,51,51,0.12)" : "rgba(184,132,62,0.08)",
+              minWidth: 280,
+              textAlign: "center",
+              fontSize: 14,
+              letterSpacing: "0.04em",
+            }}
+            className="cz fadein"
+          >
+            {gameOver
+              ? gameOver
+              : aiThinking
+              ? "The engine is thinking…"
+              : `${turn === "w" ? "White" : "Black"} to move${inCheck ? " — Check!" : ""}`}
+          </div>
+
+          {/* board */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(8, min(11vw, 60px))",
+              gridTemplateRows: "repeat(8, min(11vw, 60px))",
+              border: `6px solid #3a2c1a`,
+              boxShadow: "0 18px 50px rgba(0,0,0,0.55), 0 0 0 1px #1a130b",
+              borderRadius: 2,
+            }}
+          >
+            {rows.map((r) =>
+              cols.map((c) => {
+                const piece = board[r][c];
+                const isLight = (r + c) % 2 === 0;
+                const isSelected = selected && selected[0] === r && selected[1] === c;
+                const moveHere = legalTargets.find((m) => m.to[0] === r && m.to[1] === c);
+                const isLastFrom = lastMove && lastMove.from[0] === r && lastMove.from[1] === c;
+                const isLastTo = lastMove && lastMove.to[0] === r && lastMove.to[1] === c;
+                const isKingInCheck = inCheck && kingPos && kingPos[0] === r && kingPos[1] === c;
+
+                return (
+                  <div
+                    key={`${r}-${c}`}
+                    className={`sq ${isKingInCheck ? "glow" : ""}`}
+                    onClick={() => handleSquareClick(r, c)}
+                    style={{
+                      width: "min(11vw, 60px)",
+                      height: "min(11vw, 60px)",
+                      background: isSelected
+                        ? "#cfa84f"
+                        : isLastFrom || isLastTo
+                        ? isLight
+                          ? "#d8c98a"
+                          : "#a9924f"
+                        : isLight
+                        ? LIGHT
+                        : DARK,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {/* file/rank labels */}
+                    {c === (flipped ? 7 : 0) && (
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: 2,
+                          left: 3,
+                          fontSize: 10,
+                          opacity: 0.55,
+                          color: isLight ? DARK : LIGHT,
+                        }}
+                      >
+                        {8 - r}
+                      </span>
+                    )}
+                    {r === (flipped ? 0 : 7) && (
+                      <span
+                        style={{
+                          position: "absolute",
+                          bottom: 1,
+                          right: 3,
+                          fontSize: 10,
+                          opacity: 0.55,
+                          color: isLight ? DARK : LIGHT,
+                        }}
+                      >
+                        {FILES[c]}
+                      </span>
+                    )}
+
+                    {moveHere && !piece && (
+                      <div
+                        style={{
+                          width: "30%",
+                          height: "30%",
+                          borderRadius: "50%",
+                          background: "rgba(40,30,15,0.35)",
+                        }}
+                      />
+                    )}
+                    {moveHere && piece && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          inset: 3,
+                          borderRadius: "50%",
+                          boxShadow: "inset 0 0 0 3px rgba(40,30,15,0.45)",
+                        }}
+                      />
+                    )}
+
+                    {piece && (
+                      <span
+                        className="piece"
+                        style={{
+                          fontSize: "min(8.5vw, 46px)",
+                          transform: isSelected ? "scale(1.08)" : "scale(1)",
+                          color: piece.color === "w" ? "#fbf6ea" : "#211a12",
+                          textShadow:
+                            piece.color === "w"
+                              ? "0 1px 2px rgba(0,0,0,0.6), 0 0 1px #000"
+                              : "0 1px 1px rgba(255,255,255,0.15)",
+                          filter: "drop-shadow(0 2px 1px rgba(0,0,0,0.25))",
+                        }}
+                      >
+                        {PIECE_GLYPH[piece.color][piece.type]}
+                      </span>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* controls */}
+          <div style={{ display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap", justifyContent: "center" }}>
+            <button className="btn" onClick={handleReset}>New Game</button>
+            <button className="btn" onClick={handleUndo} disabled={stack.length === 0} style={{ opacity: stack.length === 0 ? 0.4 : 1 }}>
+              Undo
+            </button>
+            <button className="btn" onClick={() => setFlipped((f) => !f)}>Flip Board</button>
+            <button
+              className="btn"
+              onClick={() => setHintOn((h) => !h)}
+              style={{ borderColor: hintOn ? ACCENT : undefined, color: hintOn ? "#fff" : undefined }}
+            >
+              {hintOn ? "Hints: On" : "Hints: Off"}
+            </button>
+          </div>
+        </div>
+
+        {/* side panel */}
+        <div style={{ width: 280, display: "flex", flexDirection: "column", gap: 16 }}>
+          {/* opponent settings */}
+          <Panel title="Opponent">
+            <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+              <ToggleBtn active={mode === "human"} onClick={() => setMode("human")}>
+                Human vs Human
+              </ToggleBtn>
+              <ToggleBtn active={mode === "ai"} onClick={() => setMode("ai")}>
+                Vs Engine
+              </ToggleBtn>
+            </div>
+            {mode === "ai" && (
+              <>
+                <div className="crimson" style={{ fontSize: 12, color: "#8a7a5c", marginBottom: 6 }}>
+                  Engine plays
+                </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+                  <ToggleBtn active={aiColor === "b"} onClick={() => setAiColor("b")}>
+                    Black
+                  </ToggleBtn>
+                  <ToggleBtn active={aiColor === "w"} onClick={() => setAiColor("w")}>
+                    White
+                  </ToggleBtn>
+                </div>
+                <div className="crimson" style={{ fontSize: 12, color: "#8a7a5c", marginBottom: 6 }}>
+                  Difficulty
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {["easy", "medium", "hard"].map((d) => (
+                    <ToggleBtn key={d} active={difficulty === d} onClick={() => setDifficulty(d)}>
+                      {d[0].toUpperCase() + d.slice(1)}
+                    </ToggleBtn>
+                  ))}
+                </div>
+              </>
+            )}
+          </Panel>
+
+          {/* captured pieces */}
+          <Panel title="Captured Material">
+            <CapturedRow label="By White" pieces={captured.w} color="b" />
+            <CapturedRow label="By Black" pieces={captured.b} color="w" />
+            <div className="crimson" style={{ marginTop: 8, fontSize: 13, color: ACCENT, textAlign: "center" }}>
+              {materialDiff === 0 ? "Material even" : `${materialDiff > 0 ? "White" : "Black"} +${Math.abs(materialDiff)}`}
+            </div>
+          </Panel>
+
+          {/* move history */}
+          <Panel title="Move Log">
+            <div ref={moveListRef} style={{ maxHeight: 280, overflowY: "auto", paddingRight: 4 }}>
+              {history.length === 0 ? (
+                <div className="crimson" style={{ fontStyle: "italic", color: "#8a7a5c", fontSize: 13 }}>
+                  No moves played yet.
+                </div>
+              ) : (
+                <div style={{ display: "grid", gridTemplateColumns: "28px 1fr 1fr", rowGap: 4, fontSize: 14 }} className="crimson">
+                  {Array.from({ length: Math.ceil(history.length / 2) }).map((_, i) => (
+                    <React.Fragment key={i}>
+                      <div style={{ color: "#8a7a5c" }}>{i + 1}.</div>
+                      <div>{history[i * 2]?.san}</div>
+                      <div>{history[i * 2 + 1]?.san || ""}</div>
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Panel>
+
+          {hintOn && selected && (
+            <Panel title="Selected Piece">
+              <div className="crimson" style={{ fontSize: 13 }}>
+                {PIECE_NAME[board[selected[0]][selected[1]]?.type]} on {squareName(...selected)} —{" "}
+                {legalTargets.length} legal move{legalTargets.length === 1 ? "" : "s"}.
+              </div>
+            </Panel>
+          )}
+        </div>
+      </div>
+
+      {/* promotion modal */}
+      {promoChoice && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(10,8,5,0.7)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 50,
+          }}
+        >
+          <div
+            className="fadein"
+            style={{
+              background: "linear-gradient(180deg,#2c2316,#1c160d)",
+              border: `1px solid ${ACCENT}55`,
+              borderRadius: 6,
+              padding: 24,
+              textAlign: "center",
+              boxShadow: "0 20px 60px rgba(0,0,0,0.6)",
+            }}
+          >
+            <div className="cz" style={{ fontSize: 14, letterSpacing: "0.08em", marginBottom: 16, color: ACCENT }}>
+              PROMOTE PAWN TO
+            </div>
+            <div style={{ display: "flex", gap: 12 }}>
+              {["Q", "R", "B", "N"].map((type) => (
+                <div
+                  key={type}
+                  onClick={() => choosePromotion(type)}
+                  style={{
+                    cursor: "pointer",
+                    width: 60,
+                    height: 60,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 38,
+                    borderRadius: 4,
+                    background: "#3a2e1f",
+                    border: "1px solid #5a4730",
+                    color: "#fbf6ea",
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = "#4a3a26")}
+                  onMouseLeave={(e) => (e.currentTarget.style.background = "#3a2e1f")}
+                >
+                  {PIECE_GLYPH[promoChoice.piece.color][type]}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="crimson" style={{ marginTop: 36, fontSize: 12, color: "#6b5d44", textAlign: "center", maxWidth: 480 }}>
+        Click a piece to see its legal moves highlighted, then click a destination square to play it.
+        Castling, en passant, and pawn promotion are fully supported.
+      </div>
+    </div>
+  );
+}
+
+function ToggleBtn({ active, onClick, children }) {
+  return (
+    <button
+      onClick={onClick}
+      className="crimson"
+      style={{
+        flex: 1,
+        cursor: "pointer",
+        padding: "7px 8px",
+        fontSize: 12,
+        borderRadius: 3,
+        border: `1px solid ${active ? ACCENT : "#4a3a26"}`,
+        background: active ? "rgba(184,132,62,0.18)" : "transparent",
+        color: active ? "#fff" : "#bba87f",
+        transition: "all .15s ease",
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Panel({ title, children }) {
+  return (
+    <div
+      style={{
+        background: "linear-gradient(180deg, rgba(58,46,31,0.55), rgba(28,22,13,0.55))",
+        border: "1px solid #4a3a26",
+        borderRadius: 5,
+        padding: "14px 16px",
+      }}
+    >
+      <div className="cz" style={{ fontSize: 12, letterSpacing: "0.12em", color: ACCENT, marginBottom: 10 }}>
+        {title.toUpperCase()}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function CapturedRow({ label, pieces, color }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6, minHeight: 26 }}>
+      <span className="crimson" style={{ fontSize: 12, color: "#8a7a5c", width: 64, flexShrink: 0 }}>
+        {label}
+      </span>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 2 }}>
+        {pieces.length === 0 ? (
+          <span style={{ fontSize: 12, color: "#54483382" }}>—</span>
+        ) : (
+          pieces
+            .slice()
+            .sort((a, b) => PIECE_VALUE[b] - PIECE_VALUE[a])
+            .map((t, i) => (
+              <span key={i} style={{ fontSize: 20, color: color === "w" ? "#fbf6ea" : "#cbb98c" }}>
+                {PIECE_GLYPH[color][t]}
+              </span>
+            ))
+        )}
+      </div>
+    </div>
+  );
+}
